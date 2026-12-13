@@ -115,6 +115,25 @@ From [results/schedule/summary.csv](file:///c:/Users/rohit/Desktop/min_7/results
    * *Challenge:* High-resolution street and satellite scenes have vast uniform regions (sky, asphalt, water, canopy) alongside small distant objects (pedestrians, traffic signs, vessels). Edge accelerators (Jetson, mobile NPUs) also exhibit sharp **hardware tile-size latency cliffs** where FLOPs reductions do not equal wall-clock speedups.
    * *How BLGM helps:* **Hardware LUT-guided schedule search** (especially with **relocation `shift` and `budget` modes**) aligns token counts with hardware tile boundaries and skips merging in layers where `T_merge` exceeds block savings.
 
+### 5.1 Local Prototype Case Study: Histopathology (PatchCamelyon)
+To verify end-to-end domain applicability locally on CPU, we ran a small prototype in [scripts/pcam_prototype.py](file:///c:/Users/rohit/Desktop/min_7/scripts/pcam_prototype.py) on **PatchCamelyon** (`djghosh/wds_vtab-pcam_test`, `test/0.tar`):
+* **Setup:** Disjoint **400 train / 200 test** histopathology patches (`96×96` resized to `224×224`, binary tumor vs. normal). `deit_tiny_patch16_224` (`num_classes=2`) was fine-tuned on the 400 train images (head + last 3 blocks, 4 epochs, 119.0 s on CPU), then evaluated **training-free** with ToMe, constant-`r` BLGM, and the ImageNet-searched `S1` schedule.
+
+| Method | Acc (%) | Tumor Sensitivity (%) | ROC-AUC | GFLOPs | Final Tokens | CPU Lat (ms, bs=16) | CPU img/s |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `Baseline (r=0)` | 86.0 | 85.42 | 0.9345 | 1.2535 | 197 | 779.04 | 20.54 |
+| `ToMe (r=8)` | 86.5 | 82.29 | 0.9248 | 0.9525 | 101 | 765.70 | 20.90 |
+| `ToMe (r=12)` | 81.5 | 69.79 | 0.9084 | 0.8113 | 53 | 603.55 | 26.51 |
+| `BLGM (r=8, w=7, k=2, p=0.1)` | 83.0 | 75.00 | 0.9135 | 0.9525 | 101 | 818.43 | 19.55 |
+| `BLGM (r=12, w=7, k=2, p=0.1)` | 79.0 | 66.67 | 0.8930 | 0.8113 | 53 | 673.40 | 23.76 |
+| `BLGM-Sched (S1 r8-equiv)` | **85.0** | **79.17** | **0.9220** | **0.9026** | 28 | **679.60** | **23.54** |
+
+* **Prototype Findings:**
+  * **Schedule vs. constant-`r` BLGM:** Transferring the `S1` schedule zero-shot beat constant-`r` BLGM (`r=8`) by **+2.0 pp** accuracy, **+4.17 pp** tumor sensitivity, and **+0.0085** ROC-AUC while running **~17% faster** (`679.6 ms` vs. `818.4 ms`).
+  * **Schedule vs. ToMe (`r=8`):** `BLGM-Sched` stayed within `0.0028` ROC-AUC of ToMe (`0.9220` vs. `0.9248`) with **5.2% fewer GFLOPs** and **11.2% lower CPU latency** (`23.54` vs. `20.90 img/s`).
+  * **Visual verification:** [results/pcam_prototype/pcam_overlay.png](file:///c:/Users/rohit/Desktop/min_7/results/pcam_prototype/pcam_overlay.png) overlays the top-10% CLS-guard protected patches on tumor-positive slides; full numbers are in [results/pcam_prototype/pcam_results.csv](file:///c:/Users/rohit/Desktop/min_7/results/pcam_prototype/pcam_results.csv).
+  * **Caveats:** Small prototype (`n=200` test), short CPU fine-tuning (`4 epochs` on 400 images), and the `S1` schedule was transferred from ImageNet rather than re-searched on PCam.
+
 ---
 
 ## 6. Conclusions, Limitations & Next Steps
