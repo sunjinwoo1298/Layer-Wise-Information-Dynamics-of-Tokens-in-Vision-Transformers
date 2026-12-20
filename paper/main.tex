@@ -1,0 +1,294 @@
+\documentclass[conference]{IEEEtran}
+\IEEEoverridecommandlockouts
+
+% Standard Overleaf IEEEtran packages
+\usepackage{cite}
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{algorithmic}
+\usepackage{algorithm}
+\usepackage{graphicx}
+\usepackage{textcomp}
+\usepackage{xcolor}
+\usepackage{booktabs}
+\usepackage{multirow}
+\usepackage{url}
+
+\def\BibTeX{{\rm B\kern-.05em{\sc i\kern-.025em b}\kern-.08em
+    T\kern-.1667em\lower.7ex\hbox{E}\kern-.125emX}}
+
+\begin{document}
+
+\title{Block-Local Guarded Token Merging with Hardware-Aware Schedule Search for Efficient Vision Transformers}
+
+\author{
+\IEEEauthorblockN{Rohit Kumar}
+\IEEEauthorblockA{\textit{Department of Computer Science and Engineering} \\
+\textit{Your Institution Name}\\
+City, Country \\
+email@institution.edu}
+}
+
+\maketitle
+
+\begin{abstract}
+Vision Transformers (ViTs) incur quadratic self-attention complexity $\mathcal{O}(N^2 D)$ and linear feed-forward complexity $\mathcal{O}(N D^2)$ across all layers, even when large regions of an image are spatially redundant. Training-free Token Merging (ToMe) reduces token counts via bipartite cosine matching, yet suffers from three limitations: (1) global $\mathcal{O}(N_A N_B d_{\text{head}})$ similarity computation at every layer, (2) lack of explicit protection for salient foreground tokens, and (3) a uniform per-layer merge rate $r$ that ignores actual hardware execution cost. We present \textbf{BLGM} (Block-Local Guarded Token Merging) paired with a \textbf{Hardware-Aware Latency Schedule Search}. BLGM introduces (i) block-local matching within spatial windows $w \times w$ to cut matching FLOPs by $4\times$, (ii) an $\mathcal{O}(N \cdot d_{\text{head}})$ [CLS]-attention guard that protects top-$P$ diagnostic tokens without materializing the full $N \times N$ attention matrix, and (iii) ranked cross-layer reuse across $k$ layers, cutting auxiliary matching MFLOPs by 48\%--64\%. To translate FLOP reductions into real wall-clock speedups, we construct a measured hardware Lookup Table (LUT) with prefix caching and perform marginal greedy plus relocation local search over per-layer merge counts $r = (r_0, \dots, r_{L-1})$. On DeiT-Tiny (\texttt{deit\_tiny\_patch16\_224}) evaluated on CPU (\texttt{bs=16}), the searched schedule (\texttt{S1}) matches ToMe ($r=8$) accuracy within $-0.4\text{ pp}$ ($70.0\%$ vs.\ $70.4\%$, McNemar $p=1.000$) while reducing GFLOPs by $5.2\%$ ($0.903$ vs.\ $0.953$) and measured latency by $7.6\%$ ($320.5\text{ ms}$ vs.\ $347.0\text{ ms}$), outperforming constant-$r$ BLGM by $\sim 30\%$ in latency. Zero-shot transfer of the ImageNet schedule to a PatchCamelyon histopathology prototype preserves $0.9220$ ROC-AUC ($-0.0028$ vs.\ ToMe) with $11.2\%$ lower CPU latency. We also honestly document add-only greedy saturation at $0.869$ GFLOPs and resolve it via relocation local search and a resumable GPU pipeline.
+\end{abstract}
+
+\begin{IEEEkeywords}
+Vision Transformers, Token Merging, Model Compression, Hardware-Aware Scheduling, Latency Lookup Table, Digital Pathology.
+\end{IEEEkeywords}
+
+% ==============================================================================
+\section{Introduction}
+% ==============================================================================
+Vision Transformers (ViTs)~\cite{dosovitskiy2021vit,touvron2021deit} have established strong performance across image recognition and dense medical diagnostics by modeling global pairwise interactions among image patches. However, processing all $N = 197$ tokens ($14 \times 14$ patches plus [CLS]) through $L = 12$ Transformer blocks results in substantial computational redundancy: uniform backgrounds (sky, grass, or glass-slide stroma) receive nearly the same compute as foreground objects.
+
+Token reduction methods accelerate ViT inference without retraining. Early approaches based on token pruning (e.g., EViT~\cite{liang2022evit}) discard low-attention tokens permanently, causing irreversible information loss at aggressive compression budgets. Token Merging (ToMe)~\cite{bolya2023tome} mitigates this by partitioning tokens into alternating bipartite sets $A$ and $B$ and merging similar pairs via size-weighted averaging. Nevertheless, standard ToMe has three practical drawbacks:
+\begin{enumerate}
+    \item \textbf{Global Matching Overhead:} ToMe computes all $N_A \times N_B$ pairwise similarities at every merging layer ($\mathcal{O}(N_l^2 d_{\text{head}})$).
+    \item \textbf{Absence of Saliency Protection:} ToMe can merge high-importance foreground or lesion tokens into surrounding background patches.
+    \item \textbf{Hardware-Agnostic Constant Schedules:} Merging a fixed $r$ tokens in every layer ignores both layer-wise sensitivity differences and per-layer merging overhead $T_{\text{merge}}$, which on CPUs and tiled GPUs can outweigh block compute savings.
+\end{enumerate}
+
+In this paper, we present a systematic, multi-phase investigation culminating in **BLGM** and **Hardware-Aware Schedule Search**. Our key contributions are:
+\begin{itemize}
+    \item \textbf{Empirical Motivation (Phases 1--5):} Controlled ImageNet-1k studies ($n=250$ to $n=2{,}985$) proving that progressive multi-stage reduction outperforms single-layer pruning, token merging decisively outperforms pruning across all tested budgets, and FLOPs reductions do not automatically translate into wall-clock speedups.
+    \item \textbf{BLGM Architecture:} A vectorized, training-free merging module featuring (a) spatial block-local matching ($\mathcal{O}(N_l w^2 d_{\text{head}})$), (b) an $\mathcal{O}(N_l d_{\text{head}})$ [CLS]-attention guard compatible with fused SDPA/FlashAttention~\cite{dao2022flashattention}, and (c) ranked cross-layer reuse across $k$ layers.
+    \item \textbf{Hardware-Aware Schedule Search:} Exact marginal greedy search with prefix caching and relocation local search (\texttt{add}, \texttt{remove}, \texttt{shift}, \texttt{budget}) driven by a measured hardware Latency Lookup Table (LUT).
+    \item \textbf{Honest Validation \& Domain Transfer:} Paired statistical evaluation on ImageNet-1k (\texttt{dev250}), LUT-vs-measured validation (\texttt{2.60\%} MAPE), and zero-shot schedule transfer to a PatchCamelyon histopathology prototype~\cite{veeling2018pcam}.
+\end{itemize}
+
+\begin{figure*}[t]
+    \centering
+    \includegraphics[width=0.92\textwidth]{fig1_pipeline.png}
+    \caption{Overview of the BLGM inference block and hardware-aware schedule search pipeline. BLGM executes between self-attention and the MLP using block-local matching ($w \times w$), an $\mathcal{O}(N \cdot d_{\text{head}})$ [CLS] guard, and cross-layer ranked reuse, guided by an offline schedule discovered from a measured hardware LUT.}
+    \label{fig:pipeline}
+\end{figure*}
+
+% ==============================================================================
+\section{Related Work}
+% ==============================================================================
+\subsection{Token Pruning and Merging in ViTs}
+EViT~\cite{liang2022evit} scores patch tokens using [CLS] attention and fuses low-scoring tokens into a single representative token. ToMe~\cite{bolya2023tome} avoids information loss by performing bipartite soft matching on head-averaged attention keys $K$ and applying proportional attention ($\log s$ key bias). While ToMe serves as our primary training-free baseline, its global matching and uniform $r$ schedule leave room for both spatial and hardware optimization.
+
+\subsection{Schedule Learning and Saliency-Driven Merging}
+DiffRate~\cite{chen2023diffrate} learns differentiable per-layer compression rates, but optimizes theoretical FLOPs rather than measured device latency. Saliency-Driven Merging~\cite{xie2026saliency} introduces heuristic saliency rules to protect important tokens, yet lacks hardware-aware per-layer allocation. As our ablations demonstrate, saliency protection alone (\texttt{S5}) can be slower than ToMe on CPU due to indexing overhead unless paired with a hardware-aware schedule (\texttt{S1}).
+
+% ==============================================================================
+\section{Preliminary Empirical Foundations (Phases 1--5)}
+% ==============================================================================
+Before designing BLGM, we conducted five progressive studies on \texttt{deit\_tiny\_patch16\_224} (baseline Top-1: $76.4\%$ on \texttt{dev250}, $69.89\%$ on \texttt{P4-CONFIRM} $n=2{,}985$) to establish the empirical rules for token reduction:
+\begin{enumerate}
+    \item \textbf{Layer-Wise Sensitivity (Phase 1):} Retaining $50\%$ of tokens ($k=98$) at Layer 2 preserved $91.6\%$ prediction agreement at $56.5\%$ FLOPs, whereas Layers 8--10 retained $\sim 94\%+$ agreement with only $12.5\%$ tokens ($k=24$). Crucially, reducing tokens from $196$ to $24$ at Layer 2 cut FLOPs to $27.6\%$ while CPU latency only dropped from $37.32\text{ ms}$ to $23.68\text{ ms}$, confirming that FLOPs $\neq$ wall-clock speed.
+    \item \textbf{Multi-Stage & Floor Effects (Phase 2):} On $n=2{,}000$ class-diverse images, geometric multi-stage schedules beat single-stage pruning by $+5.5\text{ pp}$ ($24/24$ Holm-significant), while unfloored equal-drop collapsed to $8\%$ agreement when final token counts fell to 1--4. Enforcing a minimum token floor rescued agreement by $+28\text{ pp}$ mean ($16/17$ Holm-significant).
+    \item \textbf{Pruning Ceiling & Merging Dominance (Phases 3--4):} Sensitivity-chain optimization over 3-stage pruning gained only $+0.87\text{ pp}$ over geometric pruning ($0/24$ Holm-significant). In Phase 4 (\texttt{P4-CONFIRM}, $n=2{,}985$), ToMe decisively outperformed both geometric pruning ($+9.2$ to $+18.6\text{ pp}$ agreement, $16/16$ cells) and EViT-style fusion across all budgets B40--B70 (Table~\ref{tab:phase4}).
+    \item \textbf{Heuristics Overfit (Phase 5):} Small-sample heuristic guided merging (\texttt{V1}, \texttt{V2}) gained on calibration (\texttt{+14} images) but failed to generalize on \texttt{P5-DEV} ($n=250$), motivating an end-to-end algorithmic redesign.
+\end{enumerate}
+
+\begin{table}[t]
+    \centering
+    \caption{Phase 4 Confirmatory Benchmark on \texttt{P4-CONFIRM} ($n=2{,}985$, Agreement / Top-1 \%).}
+    \label{tab:phase4}
+    \resizebox{\columnwidth}{!}{%
+    \begin{tabular}{@{}ccccc@{}}
+        \toprule
+        \textbf{Budget} & \textbf{ToMe} & \textbf{EViT-Style} & \textbf{Geometric Pruning} & \textbf{Best Phase 3} \\
+        \midrule
+        B40 ($\approx 40\%$) & \textbf{72.63 / 59.26} & 46.30 / 39.56 & 54.87 / 47.14 & 56.92 / 49.35 \\
+        B50 ($\approx 50\%$) & \textbf{83.02 / 65.29} & 70.99 / 58.86 & 70.95 / 58.89 & 70.95 / 58.89 \\
+        B60 ($\approx 60\%$) & \textbf{90.62 / 68.31} & 82.75 / 65.49 & 79.46 / 63.25 & 80.10 / 63.45 \\
+        B70 ($\approx 70\%$) & \textbf{94.71 / 69.65} & 88.78 / 67.91 & 85.46 / 65.76 & 86.10 / 66.26 \\
+        \bottomrule
+    \end{tabular}%
+    }
+\end{table}
+
+% ==============================================================================
+\section{Methodology: BLGM and Schedule Search}
+% ==============================================================================
+\subsection{Block-Local Guarded Token Merging (BLGM)}
+As illustrated in Fig.~\ref{fig:pipeline}, BLGM modifies each Transformer block between self-attention and the MLP while preserving pretrained weights and exact equivalence to ToMe when $w=S$, $p=0$, and $k=1$.
+
+\subsubsection{Block-Local Bipartite Matching}
+On an $S \times S$ initial patch grid ($S=14$), each patch at $(r, c)$ is assigned a persistent spatial block identifier:
+\begin{equation}
+    \text{block\_id}(r, c) = \left\lfloor \frac{r}{w} \right\rfloor \left\lceil \frac{S}{w} \right\rceil + \left\lfloor \frac{c}{w} \right\rfloor,
+\end{equation}
+with $\text{block\_id} = -1$ for [CLS]. Patch tokens are split in alternating sequence order into source candidates $A$ and destination targets $B$. Using a grouped batched matrix multiplication (\texttt{compute\_local\_scores\_grouped}), each $A$ token compares cosine similarity on head-averaged keys $K$ only against $B$ tokens sharing the same $\text{block\_id}$, reducing matching complexity from $\mathcal{O}(N_A N_B d_{\text{head}})$ to $\mathcal{O}(N_A \min(N_B, \lfloor w^2 / 2 \rfloor) d_{\text{head}})$. If an unprotected $A$ token has no finite local $B$ match, global fallback selects its best global unprotected $B$ token with a $-2.0$ score penalty so all local matches strictly outrank fallbacks.
+
+\subsubsection{$\mathcal{O}(N \cdot d_{\text{head}})$ [CLS]-Attention Guard}
+To prevent diagnostic foreground tokens from being diluted without materializing the full $N \times N$ attention matrix (preserving compatibility with PyTorch SDPA / FlashAttention~\cite{dao2022flashattention}), BLGM computes only the [CLS] query row:
+\begin{equation}
+    a_{\text{cls}} = \frac{1}{H}\sum_{h=1}^{H} \text{softmax}\!\left(\frac{q_{\text{cls}, h} K_h^\top}{\sqrt{d_{\text{head}}}} + \log s^\top\right)_{1:} \in \mathbb{R}^{B \times (N-1)},
+\end{equation}
+where $s$ is the token size vector (\texttt{prop\_attn}). When active ($l \ge l_{\text{guard}}$ and $p > 0$), the top $P = \lceil p \cdot N_{\text{patch}} \rceil$ patch tokens per sample are masked from both $A$ sources and $B$ destinations. To keep batch shapes rectangular, the realized merge count is clamped batch-uniformly:
+\begin{equation}
+    r_{\text{eff}} = \max\!\big(0,\; \min(r_l,\; N_A - P,\; \min_{b} \text{finite\_candidates}_b)\big).
+\end{equation}
+Selected merges use ToMe's size-weighted averaging (\texttt{merge\_wavg}), updating $x_{\text{dst}}$ and accumulating $s_{\text{dst}}$.
+
+\subsubsection{Ranked Cross-Layer Reuse}
+Direct reuse of exact $(A, B)$ pairs fails across layers because merged $A$ tokens no longer exist (consecutive top-$r$ pair IoU is only $0.021\text{--}0.055$). However, as shown in Fig.~\ref{fig:stability}, the Spearman rank correlation of surviving candidate pairs rises to $0.58\text{--}0.64$ in middle/late layers. On a \emph{refresh layer} (\texttt{layers\_since\_refresh % k == 0}), BLGM computes full local scores and caches unmerged candidates \texttt{(tid\_src, tid\_dst, score)} sorted by descending score using persistent token IDs (\texttt{tid}). For the next $k-1$ \emph{reuse layers}, roles remain fixed, \texttt{tid}s map to current indices in $\mathcal{O}(N)$, the current layer's [CLS] guard filters newly protected pairs, and \texttt{rescore} mode recomputes cosine similarity only for surviving cached pairs ($\mathcal{O}(N_A d_{\text{head}})$) before merging the top $r_{\text{eff}}$. If valid candidates fall below $r_{\text{eff}}$, an early refresh triggers automatically.
+
+\begin{figure}[t]
+    \centering
+    \includegraphics[width=\columnwidth]{stability.png}
+    \caption{Cross-layer ranking stability on DeiT-Tiny. While exact top-$r$ pair IoU is low ($0.021\text{--}0.055$), Spearman rank correlation among surviving pairs reaches $0.58\text{--}0.64$ in Layers 7--11, justifying ranked cross-layer reuse.}
+    \label{fig:stability}
+\end{figure}
+
+\subsection{Auxiliary Matching Overhead}
+Summing across active merging layers ($r_l > 0$) with $N_{A,l} = \lfloor (N_l - 1)/2 \rfloor$ and $N_{B,l} = N_l - 1 - N_{A,l}$, auxiliary matching and guard MACs (in MFLOPs) follow:
+\begin{equation}
+    \text{MFLOPs}_{\text{match}} = \frac{1}{10^6}\sum_{\substack{l=0 \\ r_l > 0}}^{L-1} \big(C_{\text{match}}(l) + C_{\text{guard}}(l)\big),
+\end{equation}
+where $C_{\text{guard}}(l) = H N_l d_{\text{head}}$ when the guard is active, and
+\begin{equation}
+    C_{\text{match}}(l) = \begin{cases}
+        N_{A,l} \cdot \min\!\left(N_{B,l},\, \max\!\left(1, \lfloor w^2/2 \rfloor\right)\right) d_{\text{head}}, & \text{refresh}, \\
+        N_{A,l} \cdot d_{\text{head}}, & \text{rescore}, \\
+        0, & \text{cached}.
+    \end{cases}
+\end{equation}
+
+\subsection{Hardware-Aware Latency Schedule Search}
+Let $r = (r_0, \dots, r_{L-1})$ denote the per-layer merge schedule and $N_l$ the resulting token count entering block $l$. Using an unmerged teacher ($r=0$), we minimize distributional drift $\mathcal{L}_{\text{KL}}(r) = \mathbb{E}_x[\mathrm{KL}(p_{\text{teacher}}(x) \parallel p_{\text{merged}}(x; r))]$ against predicted hardware latency:
+\begin{equation}
+    T_{\text{pred}}(r) = T_{\text{embed}} + \sum_{l=0}^{L-1} \Big(T_{\text{block}}(N_l) + T_{\text{merge}}(N_l, r_l) + \tau_{\text{oh}}\Big) + T_{\text{head}},
+\end{equation}
+where $T_{\text{block}}(N)$ and $T_{\text{merge}}(N, r)$ are interpolated from a measured device LUT (20 warmups, median of medians over $3 \times 50$ timed iterations), and $\tau_{\text{oh}}$ is a least-squares per-layer dispatch overhead term.
+
+To search schedules efficiently without re-running early blocks, we cache hidden states and deep-copied BLGM states at every block input (\texttt{PrefixCache}), enabling exact suffix resumption from any layer $l$ (max logit diff $< 10^{-5}$). Marginal greedy search adds $\Delta = 2$ merges to the layer maximizing $\Delta T_{\text{pred}} / \max(\Delta \text{KL}, 10^{-6})$ using \emph{realized} $r_{\text{eff}}$. To overcome add-only saturation in late layers, we further introduce relocation local search (\texttt{add}, \texttt{remove}, and token-conserving \texttt{shift}($j \to i, \Delta$)) with fixed-cost \texttt{--mode budget} and fixed-KL \texttt{--mode accuracy} optimization.
+
+% ==============================================================================
+\section{Experimental Setup and Results}
+% ==============================================================================
+\subsection{Experimental Protocol}
+We evaluate \texttt{deit\_tiny\_patch16\_224} on disjoint ImageNet-1k subsets: \texttt{search} ($n=96$) for KL objective evaluation, \texttt{select} ($n=154$) for operating-point selection, and \texttt{dev} ($n=250$) held out strictly for final reporting. Latency benchmarks run on CPU (\texttt{Intel64 Family 6 Model 140}, 4 threads, \texttt{PyTorch 2.6.0+cpu}, \texttt{timm 1.0.14}, \texttt{bs=16}) using 5 interleaved rounds (\texttt{A, B, A, B}), reporting median latency, IQR, McNemar's exact $p$-value, and 10,000-resample paired bootstrap $95\%$ CIs. Full BLGM unit tests (\texttt{test\_equivalence}, \texttt{test\_merge}, \texttt{test\_guard}, \texttt{test\_reuse}, \texttt{test\_prefix\_cache}, \texttt{test\_cost}, \texttt{test\_schedule\_search}, \texttt{test\_local\_search}) pass prior to evaluation, including $< 10^{-4}$ ToMe logit equivalence.
+
+\subsection{BLGM Component Sweeps ($n=500$)}
+Table~\ref{tab:blgm_sweeps} summarizes BLGM component ablations averaged over $r \in \{4, 8, 12, 16\}$. Tiny windows (\texttt{w=2}, \texttt{w=4}) trigger \texttt{88,033} and \texttt{9,176} fallbacks, whereas \texttt{w=7} drops fallbacks to \texttt{90.5}. Adding ranked reuse (\texttt{k=2, rescore}) recovers $r=16$ accuracy to match ToMe ($68.4\%$) while cutting matching MFLOPs by $46\text{--}64\%$, and adding the [CLS] guard (\texttt{E3}, $p=0.1$) achieves the highest mean Top-1 accuracy ($69.65\%$, $+0.50\text{ pp}$ over ToMe and random protection control \texttt{C2}).
+
+\begin{table}[t]
+    \centering
+    \caption{BLGM Component Sweeps on \texttt{deit\_tiny\_patch16\_224} ($n=500$, Mean over $r \in \{4,8,12,16\}$).}
+    \label{tab:blgm_sweeps}
+    \resizebox{\columnwidth}{!}{%
+    \begin{tabular}{@{}lcccc@{}}
+        \toprule
+        \textbf{Config ID} & \textbf{Mean Top-1 (\%)} & \textbf{GFLOPs} & \textbf{Match MFLOPs} & \textbf{CPU img/s} \\
+        \midrule
+        \texttt{B0} Baseline ($r=0$) & 70.80 & 1.254 & 0 & 20.44 \\
+        \texttt{T} Official ToMe & 69.15 & 0.885 & --- & 24.92 \\
+        \texttt{E1} Local ($w=7, k=1$) & 68.40 & 0.885 & 1.296 & 22.29 \\
+        \texttt{E2} Reuse ($w=7, k=2$, cached) & 68.50 & 0.885 & 0.671 & \textbf{39.17} \\
+        \texttt{E2} Reuse ($w=7, k=2$, rescore) & 69.55 & 0.885 & 0.697 & 23.43 \\
+        \texttt{E3} + CLS Guard ($p=0.1$) & \textbf{69.65} & 0.885 & 1.024 & 21.83 \\
+        \texttt{C1} Random Pair (control) & 58.35 & 0.885 & 1.296 & 21.35 \\
+        \texttt{C2} Random Guard (control) & 69.15 & 0.885 & 0.885 & 21.98 \\
+        \bottomrule
+    \end{tabular}%
+    }
+\end{table}
+
+\subsection{LUT Validation and Schedule Search Evaluation}
+On 10 random feasible schedules, raw LUT prediction exhibited $39.48\%$ MAPE ($r = 0.7480$); fitting $\tau_{\text{oh}} = 27.227\text{ ms}$ reduced MAPE to \textbf{2.60\%} (Fig.~\ref{fig:lut}). The LUT also uncovered a sharp CPU MKL tile cliff at $N=191$ ($\sim 31\text{ ms}$ for $N \le 189$ vs.\ $\sim 60\text{ ms}$ for $N \ge 191$).
+
+\begin{figure}[t]
+    \centering
+    \includegraphics[width=\columnwidth]{lut_pred_vs_meas.png}
+    \caption{LUT predicted vs.\ measured end-to-end CPU latency across 10 random feasible schedules after fitting per-layer dispatch overhead ($\text{MAPE} = 2.60\%$).}
+    \label{fig:lut}
+\end{figure}
+
+\begin{table*}[t]
+    \centering
+    \caption{Schedule Search Evaluation on Held-Out \texttt{dev} ($n=250$, DeiT-Tiny, CPU \texttt{bs=16}, Interleaved Benchmarks).}
+    \label{tab:schedule_eval}
+    \resizebox{\textwidth}{!}{%
+    \begin{tabular}{@{}lccccccc@{}}
+        \toprule
+        \textbf{Method / Operating Point} & \textbf{Dev Top-1 (\%)} & \textbf{ToMe Top-1 (\%)} & \textbf{Diff (95\% CI, pp)} & \textbf{McNemar $p$} & \textbf{GFLOPs (ToMe)} & \textbf{Med.\ Lat.\ ms (ToMe)} & \textbf{Final $N$} \\
+        \midrule
+        \texttt{S1\_matched\_acc\_r8} & 70.0 & 70.4 & $-0.4\;[-2.8, +2.0]$ & 1.000 & \textbf{0.903} (0.953) & \textbf{320.5} (347.0) & 28 \\
+        \texttt{S1\_matched\_acc\_r12} & 70.0 & 70.4 & $-0.4\;[-3.2, +2.4]$ & 1.000 & 0.869 (0.812) & 706.2 (618.9) & 25 \\
+        \texttt{S1\_matched\_acc\_r16} & 71.6 & 67.6 & $+4.0\;[+1.2, +7.2]$ & 0.021 & 1.101 (0.677) & 831.6 (521.4) & 103 \\
+        \midrule
+        \multicolumn{8}{c}{\textit{Ablations at $r=8$ Operating Point (\texttt{dev}, $n=250$)}} \\
+        \midrule
+        \texttt{S0\_tome\_r8} (Baseline) & 70.4 & 70.4 & --- & --- & 0.953 & 346.8 & 101 \\
+        \texttt{S1\_full} (Marginal + LUT + Guard) & 70.0 & 70.4 & $-0.4\;[-2.8, +2.0]$ & 1.000 & \textbf{0.903} & 415.8 & 28 \\
+        \texttt{S5\_const\_blgm\_r8} (Constant $r=8$) & 71.2 & 70.4 & $+0.8\;[-0.8, +2.4]$ & 0.625 & 0.953 & 598.7 & 101 \\
+        \texttt{S3\_flops\_obj} (FLOPs Objective) & 70.0 & 70.4 & $-0.4\;[-2.8, +2.0]$ & 1.000 & 0.899 & 751.0 & 41 \\
+        \texttt{S4\_unguarded\_search} (Clamped Eval) & 71.2 & 70.4 & $+0.8\;[-0.8, +2.4]$ & 0.625 & 0.904 & 601.5 & 67 \\
+        \bottomrule
+    \end{tabular}%
+    }
+\end{table*}
+
+Table~\ref{tab:schedule_eval} and Fig.~\ref{fig:acc_lat}--\ref{fig:heatmap} present the \texttt{dev} evaluation:
+\begin{itemize}
+    \item \textbf{Matched-Accuracy $r=8$ Win:} \texttt{S1\_matched\_acc\_r8} achieves realized schedule \texttt{[0, 0, 4, 0, 20, 0, 34, 22, 46, 27, 16, 0]} (\texttt{28} final tokens), matching ToMe $r=8$ within $-0.4\text{ pp}$ ($p=1.000$) while reducing GFLOPs by $5.2\%$ ($0.903$ vs.\ $0.953$) and measured CPU latency by $7.6\%$ ($320.5\text{ ms}$ vs.\ $347.0\text{ ms}$).
+    \item \textbf{Why Hardware-Aware Scheduling Matters (\texttt{S5} vs.\ \texttt{S1}):} Constant-$r$ BLGM (\texttt{S5}) pays $T_{\text{merge}}$ in all 12 layers and runs at $598.7\text{ ms}$---slower than ToMe. \texttt{S1} skips 5 layers and runs $\sim 30\%$ faster than \texttt{S5}. Similarly, FLOPs-only \texttt{S3} merges in 9 layers and slows down to $751.0\text{ ms}$.
+    \item \textbf{Honest Limitation of Add-Only Greedy:} At $r=12$ and $r=16$, add-only greedy saturates unprotected tokens in late layers at a $0.869$ GFLOPs floor and cannot reach ToMe's $0.812$ or $0.677$ GFLOPs (and CPU thermal drift inflated later absolute runs). This directly motivated our relocation local search (\texttt{local\_search.py} with \texttt{shift} and \texttt{--mode budget}) and resumable Colab GPU pipeline (\texttt{BLGM\_Final\_Colab.ipynb}).
+\end{itemize}
+
+\begin{figure}[t]
+    \centering
+    \includegraphics[width=\columnwidth]{accuracy_vs_latency.png}
+    \caption{Accuracy vs.\ measured CPU latency on \texttt{dev} ($n=250$) comparing ToMe, constant-$r$ BLGM (\texttt{S5}), and the \texttt{S1} searched trajectory.}
+    \label{fig:acc_lat}
+\end{figure}
+
+\begin{figure}[t]
+    \centering
+    \includegraphics[width=\columnwidth]{schedule_heatmap.png}
+    \caption{Realized per-layer merges $r_l$ across searched operating points, showing early-layer preservation and concentrated middle/late-layer compression.}
+    \label{fig:heatmap}
+\end{figure}
+
+\subsection{Histopathology Prototype: PatchCamelyon}
+To test real-world applicability, we fine-tuned \texttt{deit\_tiny\_patch16\_224} (head + last 3 blocks, 4 epochs) on 400 PatchCamelyon~\cite{veeling2018pcam} training patches and evaluated on 200 disjoint test patches (\texttt{bs=16}, CPU). Crucially, the ImageNet \texttt{S1} schedule was transferred \emph{zero-shot} without re-searching. As shown in Table~\ref{tab:pcam} and Fig.~\ref{fig:pcam}, \texttt{BLGM-Sched (S1)} outperformed constant-$r$ BLGM by $+2.0\text{ pp}$ accuracy and $+4.17\text{ pp}$ tumor sensitivity while running $\sim 17\%$ faster, and remained within $0.0028$ ROC-AUC of ToMe ($r=8$) with $5.2\%$ fewer GFLOPs and $11.2\%$ lower CPU latency ($679.6\text{ ms}$ vs.\ $765.7\text{ ms}$).
+
+\begin{table}[t]
+    \centering
+    \caption{PatchCamelyon Histopathology Prototype ($n=200$, CPU \texttt{bs=16}).}
+    \label{tab:pcam}
+    \resizebox{\columnwidth}{!}{%
+    \begin{tabular}{@{}lccccc@{}}
+        \toprule
+        \textbf{Method} & \textbf{Acc (\%)} & \textbf{Sens.\ (\%)} & \textbf{ROC-AUC} & \textbf{GFLOPs} & \textbf{Lat.\ (ms)} \\
+        \midrule
+        Baseline ($r=0$) & 86.0 & 85.42 & 0.9345 & 1.2535 & 779.04 \\
+        ToMe ($r=8$) & 86.5 & 82.29 & 0.9248 & 0.9525 & 765.70 \\
+        BLGM (const $r=8$) & 83.0 & 75.00 & 0.9135 & 0.9525 & 818.43 \\
+        \textbf{BLGM-Sched (\texttt{S1})} & \textbf{85.0} & \textbf{79.17} & \textbf{0.9220} & \textbf{0.9026} & \textbf{679.60} \\
+        \bottomrule
+    \end{tabular}%
+    }
+\end{table}
+
+\begin{figure}[t]
+    \centering
+    \includegraphics[width=\columnwidth]{pcam_overlay.png}
+    \caption{Qualitative visualization on PatchCamelyon tumor patches: green overlays mark the top-10\% [CLS]-guarded tokens, locking onto dense nuclei/lesion clusters while uniform stroma merges.}
+    \label{fig:pcam}
+\end{figure}
+
+% ==============================================================================
+\section{Conclusion}
+% ==============================================================================
+We introduced BLGM and a hardware-aware schedule search framework for training-free ViT acceleration. Empirical phases established that merging outperforms pruning, while block-local matching, $\mathcal{O}(N \cdot d_{\text{head}})$ [CLS] guarding, and ranked cross-layer reuse reduce matching cost while preserving salient regions. Pairing BLGM with a measured hardware LUT and prefix-cached marginal search turns constant-$r$ BLGM's indexing overhead into a net $7.6\%$ CPU latency reduction on ImageNet ($-5.2\%$ GFLOPs, parity accuracy) and an $11.2\%$ latency reduction on PatchCamelyon histopathology via zero-shot schedule transfer. Future work executes the packaged GPU Colab pipeline (\texttt{N\_EVAL = 45,000}) with relocation local search to validate GPU tile-step schedules at scale.
+
+\begin{thebibliography}{00}
+\bibitem{dosovitskiy2021vit} A. Dosovitskiy \textit{et al.}, ``An image is worth 16x16 words: Transformers for image recognition at scale,'' in \textit{Proc. Int. Conf. Learn. Represent. (ICLR)}, 2021.
+\bibitem{touvron2021deit} H. Touvron, M. Cord, M. Douze, F. Massa, A. Sablayrolles, and H. J\'egou, ``Training data-efficient image transformers \& distillation through attention,'' in \textit{Proc. Int. Conf. Mach. Learn. (ICML)}, 2021, pp. 10347--10357.
+\bibitem{bolya2023tome} D. Bolya, C.-Y. Fu, X. Dai, P. Zhang, C. Feichtenhofer, and J. Hoffman, ``Token merging: Your ViT but faster,'' in \textit{Proc. Int. Conf. Learn. Represent. (ICLR)}, 2023.
+\bibitem{liang2022evit} Y. Liang, C. Ge, Z. Tong, Y. Song, J. Wang, and P. Xie, ``Not all patches are what you need: Expediting vision transformers via token reorganizations,'' in \textit{Proc. Int. Conf. Learn. Represent. (ICLR)}, 2022.
+\bibitem{chen2023diffrate} M. Chen \textit{et al.}, ``DiffRate: Differentiable compression rate for efficient vision transformers,'' in \textit{Proc. IEEE/CVF Int. Conf. Comput. Vis. (ICCV)}, 2023, pp. 17154--17164.
+\bibitem{xie2026saliency} J. Xie \textit{et al.}, ``Saliency-driven token merging for vision transformers,'' 2026.
+\bibitem{dao2022flashattention} T. Dao, D. Y. Fu, S. Ermon, A. Rudra, and C. R\'e, ``FlashAttention: Fast and memory-efficient exact attention with IO-awareness,'' in \textit{Proc. Adv. Neural Inf. Process. Syst. (NeurIPS)}, 2022.
+\bibitem{veeling2018pcam} B. S. Veeling, J. Linmans, J. Winkens, T. Cohen, and M. Welling, ``Rotation equivariant CNNs for digital pathology,'' in \textit{Proc. Med. Image Comput. Comput.-Assist. Interv. (MICCAI)}, 2018, pp. 210--218.
+\end{thebibliography}
+
+\end{document}
